@@ -4,7 +4,7 @@
 
 # Client listen address. A change needs a restart.
 listen: 0.0.0.0:6432
-# Admin HTTP API: /stats, /pools, /events, /metrics, /pause, /resume, /reload. Empty turns it off.
+# Admin HTTP API: /stats, /pools, /backend, /events, /metrics, /pause, /resume, /reload. Empty turns it off.
 admin_listen: 127.0.0.1:9930
 # Reject POST requests and turn off pprof on the admin API, for a public demo.
 admin_read_only: false
@@ -20,6 +20,9 @@ shutdown_timeout: 30s
 max_client_conn: 10000
 
 server:
+  # A host/port/sslmode change is a generation switch on reload: the new address is
+  # probed first, and the current backend keeps serving when the probe fails.
+  # Running transactions finish on the old backend; new ones dial the new one.
   host: 127.0.0.1
   port: 5432
   # disable, prefer, require, verify-ca or verify-full.

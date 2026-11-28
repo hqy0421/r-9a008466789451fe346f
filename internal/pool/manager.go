@@ -4,32 +4,113 @@ import (
 	"context"
 	"sort"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/sanjeepan23/pgmux/internal/config"
 	"github.com/sanjeepan23/pgmux/internal/metrics"
 )
 
-// Manager owns all pools.
-type Manager struct {
-	dialer atomic.Pointer[Dialer]
-	cfg    atomic.Pointer[config.Config]
+// backend is the adopted configuration: the generation the pools serve.
+type backend struct {
+	gen    uint64
+	cfg    *config.Config
+	dialer *Dialer
+	since  time.Time
+}
 
-	mu    sync.Mutex
-	pools map[Key]*Pool
+// stagedBackend is a prepared backend configuration that failed validation and was
+// never adopted. The admin API shows it so that operators can tell a prepared
+// config apart from the one that is actually in effect.
+type stagedBackend struct {
+	addr    string
+	sslMode string
+	err     string
+	when    time.Time
+}
+
+// BackendInfo describes the adopted backend generation.
+type BackendInfo struct {
+	Generation uint64    `json:"generation"`
+	Addr       string    `json:"addr"`
+	SSLMode    string    `json:"sslmode"`
+	Since      time.Time `json:"since"`
+}
+
+// StagedInfo describes a prepared backend config that was not adopted.
+type StagedInfo struct {
+	Addr    string    `json:"addr"`
+	SSLMode string    `json:"sslmode"`
+	State   string    `json:"state"` // "failed": validation did not pass
+	Error   string    `json:"error"`
+	Since   time.Time `json:"since"`
+}
+
+// BackendStatus reports the adopted backend and, if any, the last staged one.
+type BackendStatus struct {
+	Active BackendInfo `json:"active"`
+	Staged *StagedInfo `json:"staged,omitempty"`
+}
+
+// Manager owns all pools and the backend generation they serve.
+type Manager struct {
+	mu     sync.Mutex
+	pools  map[Key]*Pool
+	cur    backend
+	staged *stagedBackend
 }
 
 // NewManager returns a Manager that dials servers with d.
 func NewManager(cfg *config.Config, d *Dialer) *Manager {
 	m := &Manager{pools: map[Key]*Pool{}}
-	m.dialer.Store(d)
-	m.cfg.Store(cfg)
+	m.cur = backend{gen: 1, cfg: cfg, dialer: d, since: time.Now()}
 	return m
 }
 
-// Dialer returns the current dialer.
-func (m *Manager) Dialer() *Dialer { return m.dialer.Load() }
+// Dialer returns the dialer of the adopted generation.
+func (m *Manager) Dialer() *Dialer {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.cur.dialer
+}
+
+// BackendChanged reports if d points at a different backend than the adopted one.
+// The backend identity is the address and the SSL mode; dialer-only changes such
+// as connect_timeout do not start a new generation.
+func (m *Manager) BackendChanged(d *Dialer) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return d.Addr != m.cur.dialer.Addr || d.SSLMode != m.cur.dialer.SSLMode
+}
+
+// NoteStaged records that a prepared backend config failed validation, so the
+// admin API can show it next to the generation that is actually in effect.
+func (m *Manager) NoteStaged(d *Dialer, err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.staged = &stagedBackend{addr: d.Addr, sslMode: d.SSLMode, err: err.Error(), when: time.Now()}
+}
+
+// BackendStatus returns the adopted backend and the last staged one, if any.
+func (m *Manager) BackendStatus() BackendStatus {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s := BackendStatus{Active: BackendInfo{
+		Generation: m.cur.gen,
+		Addr:       m.cur.dialer.Addr,
+		SSLMode:    m.cur.dialer.SSLMode,
+		Since:      m.cur.since,
+	}}
+	if m.staged != nil {
+		s.Staged = &StagedInfo{
+			Addr:    m.staged.addr,
+			SSLMode: m.staged.sslMode,
+			State:   "failed",
+			Error:   m.staged.err,
+			Since:   m.staged.when,
+		}
+	}
+	return s
+}
 
 // Get returns the pool for key and creates it if needed. The login is used only when the pool is new.
 func (m *Manager) Get(key Key, login Login) *Pool {
@@ -38,7 +119,7 @@ func (m *Manager) Get(key Key, login Login) *Pool {
 	if p, ok := m.pools[key]; ok {
 		return p
 	}
-	p := newPool(key, m.cfg.Load().PoolFor(key.Database), login, m.Dialer)
+	p := newPool(key, m.cur.cfg.PoolFor(key.Database), login, m.cur.dialer, m.cur.gen)
 	m.pools[key] = p
 	return p
 }
@@ -60,13 +141,37 @@ func (m *Manager) Pools() []*Pool {
 	return out
 }
 
-// Reload applies a new config and dialer to all pools.
+// Reload applies a new config and dialer to all pools. When the dialer points at a
+// different backend, the generation advances: pools rotate to the new backend, so
+// new transactions dial the new address while old-generation connections finish
+// their transactions and close. The caller must validate a new backend first;
+// Reload adopts whatever it gets and clears the staged record.
 func (m *Manager) Reload(cfg *config.Config, d *Dialer) {
-	m.cfg.Store(cfg)
-	if d != nil {
-		m.dialer.Store(d)
+	m.mu.Lock()
+	if d == nil {
+		d = m.cur.dialer
 	}
-	for _, p := range m.Pools() {
+	rotate := d.Addr != m.cur.dialer.Addr || d.SSLMode != m.cur.dialer.SSLMode
+	if rotate {
+		m.cur = backend{gen: m.cur.gen + 1, cfg: cfg, dialer: d, since: time.Now()}
+	} else {
+		m.cur.cfg = cfg
+		m.cur.dialer = d
+	}
+	m.staged = nil
+	gen, dialer := m.cur.gen, m.cur.dialer
+	pools := make([]*Pool, 0, len(m.pools))
+	for _, p := range m.pools {
+		pools = append(pools, p)
+	}
+	m.mu.Unlock()
+
+	for _, p := range pools {
+		if rotate {
+			p.Rotate(gen, dialer)
+		} else {
+			p.SetDialer(dialer)
+		}
 		p.Resize(cfg.PoolFor(p.Key.Database))
 	}
 }

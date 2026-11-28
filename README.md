@@ -120,6 +120,13 @@ See [pgmux.example.yaml](pgmux.example.yaml) for every setting and its default. 
 config file and the userlist when they change, on `SIGHUP`, and on `POST /reload`. Pool sizes,
 timeouts, users and TLS certificates change without a restart. Listen addresses need a restart.
 
+A change of the server address is a generation switch. pgmux probes the new address first and
+keeps the current generation when the probe fails, so a bad address never takes traffic. Once the
+new backend validates, new transactions dial it, idle connections to the old backend close, and
+transactions that are still running finish on their old connections, which close when they come
+back instead of re-entering the pool. `GET /backend` shows the adopted generation and any staged
+config that failed validation.
+
 The userlist uses the PgBouncer format: `"user" "secret"`. The secret can be a plaintext password,
 an MD5 hash, or a SCRAM secret. pgmux needs one of these to log in to Postgres:
 
@@ -133,6 +140,7 @@ an MD5 hash, or a SCRAM secret. pgmux needs one of these to log in to Postgres:
 | --- | --- |
 | `GET /stats` | Totals for clients, servers, queries, transactions and errors |
 | `GET /pools` | One entry per pool |
+| `GET /backend` | Adopted backend generation and any staged config that failed validation |
 | `GET /events` | Server-Sent Events with stats and pools, once a second |
 | `GET /metrics` | Prometheus metrics |
 | `POST /pause?user=&db=&timeout=` | Stop handing out servers and wait for active ones to return |

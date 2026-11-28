@@ -728,7 +728,14 @@ func (s *Session) cancel() {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := s.srv.Manager.Dialer().Cancel(ctx, s.backend.PID, s.backend.Secret); err != nil {
+	// The cancel must reach the backend that runs the query. After a backend
+	// switch that is the dialer of the connection's own generation, not the
+	// pool's current one.
+	d := s.backend.Dialer()
+	if d == nil {
+		d = s.srv.Manager.Dialer()
+	}
+	if err := d.Cancel(ctx, s.backend.PID, s.backend.Secret); err != nil {
 		metrics.ErrorsTotal.WithLabelValues(metrics.ErrCancel).Inc()
 		s.log.Warn("cancel request failed", "err", err)
 	}

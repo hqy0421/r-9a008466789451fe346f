@@ -30,12 +30,13 @@ var (
 
 // Pool is a set of server connections for one (user, database) pair.
 type Pool struct {
-	Key    Key
-	dialer func() *Dialer
+	Key Key
 
 	mu       sync.Mutex
 	settings config.PoolSettings
 	login    Login
+	dialer   *Dialer // dials the backend of the current generation
+	gen      uint64  // the backend generation this pool serves
 	idle     []*Conn // a stack, so the most recently used connection is reused first
 	total    int     // open connections plus connections that are being dialed
 	inUse    int     // connections that a client holds, or that a client is dialing
@@ -48,8 +49,8 @@ type Pool struct {
 	clients atomic.Int64
 }
 
-func newPool(key Key, settings config.PoolSettings, login Login, dialer func() *Dialer) *Pool {
-	return &Pool{Key: key, settings: settings, login: login, dialer: dialer}
+func newPool(key Key, settings config.PoolSettings, login Login, dialer *Dialer, gen uint64) *Pool {
+	return &Pool{Key: key, settings: settings, login: login, dialer: dialer, gen: gen}
 }
 
 // Settings returns the current pool settings.
@@ -181,10 +182,14 @@ func (p *Pool) acquire(ctx context.Context) (*Conn, error) {
 	}
 }
 
-// check validates an idle connection before reuse. It destroys the connection and returns nil if it is bad.
+// check validates an idle connection before reuse. It destroys the connection and
+// returns nil if it is bad or belongs to an older backend generation.
 func (p *Pool) check(ctx context.Context, c *Conn) *Conn {
 	s := p.Settings()
-	if !c.DrainAsync() || (s.MaxLifetime > 0 && time.Since(c.createdAt) > s.MaxLifetime) {
+	p.mu.Lock()
+	stale := c.gen < p.gen
+	p.mu.Unlock()
+	if stale || !c.DrainAsync() || (s.MaxLifetime > 0 && time.Since(c.createdAt) > s.MaxLifetime) {
 		p.Destroy(c)
 		return nil
 	}
@@ -205,8 +210,9 @@ func (p *Pool) dialNew(ctx context.Context) (*Conn, error) {
 	p.mu.Lock()
 	login := p.login
 	login.Database = p.settings.ServerDB
+	d, gen := p.dialer, p.gen
 	p.mu.Unlock()
-	c, err := p.dialer().Dial(ctx, login)
+	c, err := d.Dial(ctx, login)
 	if err != nil {
 		p.mu.Lock()
 		p.total--
@@ -216,6 +222,10 @@ func (p *Pool) dialNew(ctx context.Context) (*Conn, error) {
 		metrics.ErrorsTotal.WithLabelValues(metrics.ErrServerConnect).Inc()
 		return nil, err
 	}
+	// The connection belongs to the generation that started the dial. If the pool
+	// rotated while the handshake was in flight, the connection is handed to its
+	// waiter but must not re-enter the pool when it comes back.
+	c.gen, c.dialer = gen, d
 	metrics.ServerConnectionsTotal.Inc()
 	p.mu.Lock()
 	p.dialedOK = true
@@ -227,11 +237,12 @@ func (p *Pool) dialNew(ctx context.Context) (*Conn, error) {
 }
 
 // Release returns a connection to the pool. The caller must leave it idle, outside any transaction.
+// Connections from an older backend generation close instead of going back to the idle list.
 func (p *Pool) Release(c *Conn) {
 	p.mu.Lock()
 	p.inUse--
 	s := p.settings
-	if c.Broken() || p.closed || p.total > s.MaxSize || (s.MaxLifetime > 0 && time.Since(c.createdAt) > s.MaxLifetime) {
+	if c.Broken() || p.closed || c.gen < p.gen || p.total > s.MaxSize || (s.MaxLifetime > 0 && time.Since(c.createdAt) > s.MaxLifetime) {
 		p.total--
 		p.dispatchLocked()
 		p.mu.Unlock()
@@ -290,6 +301,36 @@ func (p *Pool) Resize(s config.PoolSettings) {
 	for _, c := range extra {
 		c.Close()
 	}
+}
+
+// Rotate switches the pool to a new backend generation. Future dials use d, idle
+// connections of the old generation close at once, and connections that clients
+// still hold keep serving their transactions but close when they come back.
+func (p *Pool) Rotate(gen uint64, d *Dialer) {
+	p.mu.Lock()
+	if gen <= p.gen {
+		p.mu.Unlock()
+		return
+	}
+	p.gen = gen
+	p.dialer = d
+	p.params = nil // the new backend reports its own parameters
+	idle := p.idle
+	p.idle = nil
+	p.total -= len(idle)
+	p.dispatchLocked()
+	p.mu.Unlock()
+	for _, c := range idle {
+		c.Close()
+	}
+}
+
+// SetDialer updates the dialer for future connections without changing the generation.
+// It applies dialer-only changes, such as connect_timeout, when the backend is unchanged.
+func (p *Pool) SetDialer(d *Dialer) {
+	p.mu.Lock()
+	p.dialer = d
+	p.mu.Unlock()
 }
 
 // Pause stops new acquires and waits until clients release all connections or ctx ends.
@@ -392,6 +433,7 @@ type Stats struct {
 	Database       string `json:"database"`
 	Mode           string `json:"mode"`
 	Paused         bool   `json:"paused"`
+	Generation     uint64 `json:"generation"`
 	MaxSize        int    `json:"max_size"`
 	MinSize        int    `json:"min_size"`
 	Clients        int    `json:"clients"`
@@ -410,6 +452,7 @@ func (p *Pool) Stats() Stats {
 		Database:       p.Key.Database,
 		Mode:           p.settings.Mode,
 		Paused:         p.paused,
+		Generation:     p.gen,
 		MaxSize:        p.settings.MaxSize,
 		MinSize:        p.settings.MinSize,
 		Clients:        int(p.clients.Load()),

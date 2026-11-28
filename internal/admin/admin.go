@@ -48,6 +48,7 @@ func (a *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /stats", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, a.stats()) })
 	mux.HandleFunc("GET /pools", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, a.pools()) })
+	mux.HandleFunc("GET /backend", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, a.Manager.BackendStatus()) })
 	mux.HandleFunc("GET /events", a.events)
 	mux.HandleFunc("POST /pause", a.write(a.pause))
 	mux.HandleFunc("POST /resume", a.write(a.resume))

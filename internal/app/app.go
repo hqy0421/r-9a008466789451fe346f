@@ -138,6 +138,8 @@ func (a *App) Config() *config.Config { return a.cfg }
 func (a *App) Err() <-chan error { return a.serveErr }
 
 // Reload loads the config files again and applies them. On error, the old config stays.
+// A new backend address is probed before it is adopted: when the probe fails, the
+// current generation keeps serving and the prepared config shows as staged, not adopted.
 func (a *App) Reload() error {
 	a.reloadMu.Lock()
 	defer a.reloadMu.Unlock()
@@ -149,6 +151,19 @@ func (a *App) Reload() error {
 	if next.cfg.Listen != a.cfg.Listen || next.cfg.AdminListen != a.cfg.AdminListen {
 		slog.Warn("listen address changes need a restart")
 	}
+	if a.Manager.BackendChanged(next.dialer) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		err := next.dialer.Probe(ctx)
+		cancel()
+		if err != nil {
+			a.Manager.NoteStaged(next.dialer, err)
+			slog.Error("new backend failed validation, keeping the current one",
+				"addr", next.dialer.Addr, "err", err)
+			return fmt.Errorf("backend %s failed validation: %w", next.dialer.Addr, err)
+		}
+		slog.Info("new backend validated, switching generations", "addr", next.dialer.Addr)
+	}
+	a.cfg = next.cfg
 	a.Manager.Reload(next.cfg, next.dialer)
 	a.Server.Reload(next.cfg, next.creds, next.tls)
 	slog.Info("config reloaded")

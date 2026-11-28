@@ -245,6 +245,49 @@ func handleAuth(wr *protocol.Writer, body []byte, login Login, scram *auth.Scram
 	return scram, wr.Flush()
 }
 
+// Probe checks that the address answers the Postgres startup protocol, so that a
+// reload can validate a new backend before it is adopted. It does not authenticate:
+// any well-formed backend message, even an error, proves a live Postgres server.
+func (d *Dialer) Probe(ctx context.Context) error {
+	if d.ConnectTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, d.ConnectTimeout)
+		defer cancel()
+	}
+	nc, err := d.dialTransport(ctx)
+	if err != nil {
+		return err
+	}
+	defer nc.Close()
+	if dl, ok := ctx.Deadline(); ok {
+		_ = nc.SetDeadline(dl)
+	}
+	rd := protocol.NewReader(nc, 0)
+	wr := protocol.NewWriter(nc)
+	err = wr.Write(&pgproto3.StartupMessage{
+		ProtocolVersion: protocol.ProtocolVersion30,
+		Parameters:      map[string]string{"user": "pgmux_probe"},
+	})
+	if err == nil {
+		err = wr.Flush()
+	}
+	if err != nil {
+		return err
+	}
+	m, err := rd.ReadMessage()
+	if err != nil {
+		return err
+	}
+	switch m.Type {
+	case 'R', 'S', 'K', 'E', 'Z', 'N', 'v':
+		// An auth request, an error such as "role pgmux_probe does not exist" or any
+		// other regular backend message all confirm a live Postgres at this address.
+		return nil
+	default:
+		return fmt.Errorf("unexpected message %q from the new backend", m.Type)
+	}
+}
+
 // Cancel sends a cancel request for the backend with the given process ID and secret.
 func (d *Dialer) Cancel(ctx context.Context, pid uint32, secret []byte) error {
 	nc, err := d.dialTransport(ctx)

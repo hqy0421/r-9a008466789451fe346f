@@ -50,6 +50,13 @@ type Conn struct {
 	createdAt time.Time
 	lastUsed  time.Time
 	broken    atomic.Bool
+
+	// gen is the backend generation the connection was dialed in, and dialer is the
+	// dialer that opened it. A connection whose gen is older than its pool's generation
+	// must not re-enter the pool. The dialer routes cancel requests to the backend that
+	// the connection actually lives on, even after the pool moved to a new backend.
+	gen    uint64
+	dialer *Dialer
 }
 
 func newConn(nc net.Conn, rd *protocol.Reader, params map[string]string, pid uint32, secret []byte) *Conn {
@@ -140,6 +147,9 @@ func (c *Conn) MarkBroken() { c.broken.Store(true) }
 
 // Broken reports if the connection must not be reused.
 func (c *Conn) Broken() bool { return c.broken.Load() }
+
+// Dialer returns the dialer that opened the connection, or nil.
+func (c *Conn) Dialer() *Dialer { return c.dialer }
 
 // Close closes the connection and stops the read loop.
 func (c *Conn) Close() {
